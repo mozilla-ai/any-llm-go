@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -1461,4 +1462,35 @@ func newTestAPIError(t *testing.T, statusCode int) *anthropic.Error {
 		Request:    &http.Request{Method: "POST", URL: testURL},
 		Response:   &http.Response{StatusCode: statusCode},
 	}
+}
+
+func TestCompletion_CrossOriginRedirect_DropsAPIKey(t *testing.T) {
+	t.Parallel()
+
+	var got http.Header
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	t.Cleanup(target.Close)
+
+	var sent string
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = r.Header.Get("X-Api-Key")
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+
+	provider, err := New(config.WithAPIKey("secret"), config.WithBaseURL(redirector.URL))
+	require.NoError(t, err)
+
+	_, err = provider.Completion(context.Background(), providers.CompletionParams{
+		Model:    "model-id",
+		Messages: []providers.Message{{Role: providers.RoleUser, Content: "hi"}},
+	})
+	require.Error(t, err)
+
+	require.Equal(t, "secret", sent)
+	require.NotNil(t, got)
+	require.Empty(t, got.Get("X-Api-Key"))
 }

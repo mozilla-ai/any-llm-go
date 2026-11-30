@@ -214,7 +214,11 @@ func TestWithHTTPClient(t *testing.T) {
 			}
 
 			require.NoError(t, err)
-			require.Same(t, tc.client, cfg.HTTPClient())
+
+			client := cfg.HTTPClient()
+			require.NotSame(t, tc.client, client)
+			require.Equal(t, tc.client.Timeout, client.Timeout)
+			require.Nil(t, tc.client.CheckRedirect, "the caller's client must stay unmodified")
 		})
 	}
 }
@@ -254,7 +258,7 @@ func TestHTTPClientLazyCreation(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		require.Same(t, customClient, cfg.HTTPClient())
+		require.Equal(t, 5*time.Second, cfg.HTTPClient().Timeout)
 	})
 }
 
@@ -704,7 +708,7 @@ func TestHTTPClient_WithHeaders_CustomClient(t *testing.T) {
 	require.Equal(t, 5*time.Second, client.Timeout)
 }
 
-func TestHTTPClient_NoHeaders_NoWrapping(t *testing.T) {
+func TestHTTPClient_NoHeaders_NoHeaderTransport(t *testing.T) {
 	t.Parallel()
 
 	cfg, err := New()
@@ -713,8 +717,158 @@ func TestHTTPClient_NoHeaders_NoWrapping(t *testing.T) {
 	client := cfg.HTTPClient()
 	require.NotNil(t, client)
 
-	// Without headers, the client is left unwrapped and carries no custom transport.
+	// Without headers, the client carries no custom transport.
 	require.Nil(t, client.Transport)
+	// The redirect policy is always wrapped to drop credentials on a cross-origin redirect.
+	require.NotNil(t, client.CheckRedirect)
+}
+
+// testRedirectPair starts a server that records the headers it receives, and a
+// second server on another origin that redirects every request to the first.
+func testRedirectPair(t *testing.T) (redirectURL string, received func() http.Header) {
+	t.Helper()
+
+	var got http.Header
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+
+	return redirector.URL, func() http.Header { return got }
+}
+
+func TestHTTPClient_CrossOriginRedirect_DropsCredentials(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "default client"},
+		{name: "custom client", opts: []Option{WithHTTPClient(&http.Client{Timeout: 5 * time.Second})}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			redirectURL, received := testRedirectPair(t)
+			opts := append([]Option{WithHeader("cf-aig-authorization", "Bearer proxy-token")}, tc.opts...)
+			cfg, err := New(opts...)
+			require.NoError(t, err)
+
+			req, err := http.NewRequest(http.MethodGet, redirectURL, nil)
+			require.NoError(t, err)
+			req.Header.Set("X-Api-Key", "secret")
+			req.Header.Set("X-Goog-Api-Key", "secret")
+			req.Header.Set("X-Custom", "kept")
+
+			resp, err := cfg.HTTPClient().Do(req)
+			require.NoError(t, err)
+			// A close error does not affect what the test checks.
+			defer func() { _ = resp.Body.Close() }()
+
+			got := received()
+			require.Empty(t, got.Get("X-Api-Key"))
+			require.Empty(t, got.Get("X-Goog-Api-Key"))
+			require.Empty(t, got.Get("cf-aig-authorization"))
+			require.Equal(t, "kept", got.Get("X-Custom"))
+		})
+	}
+}
+
+func TestHTTPClient_RedirectBackToOrigin_KeepsCredentialsDropped(t *testing.T) {
+	t.Parallel()
+
+	var got http.Header
+	var away *httptest.Server
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, away.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(origin.Close)
+
+	away = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, origin.URL+"/back", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(away.Close)
+
+	cfg, err := New(WithHeader("cf-aig-authorization", "Bearer proxy-token"))
+	require.NoError(t, err)
+
+	req, err := http.NewRequest(http.MethodGet, origin.URL+"/start", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Api-Key", "secret")
+	req.Header.Set("X-Custom", "kept")
+
+	resp, err := cfg.HTTPClient().Do(req)
+	require.NoError(t, err)
+	// A close error does not affect what the test checks.
+	defer func() { _ = resp.Body.Close() }()
+
+	require.NotNil(t, got)
+	require.Empty(t, got.Get("X-Api-Key"))
+	require.Empty(t, got.Get("cf-aig-authorization"))
+	require.Equal(t, "kept", got.Get("X-Custom"))
+}
+
+func TestHTTPClient_SameOriginRedirect_KeepsCredentials(t *testing.T) {
+	t.Parallel()
+
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/old" {
+			http.Redirect(w, r, "/new", http.StatusTemporaryRedirect)
+			return
+		}
+		got = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg, err := New(WithHeader("cf-aig-authorization", "Bearer proxy-token"))
+	require.NoError(t, err)
+
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/old", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Api-Key", "secret")
+
+	resp, err := cfg.HTTPClient().Do(req)
+	require.NoError(t, err)
+	// A close error does not affect what the test checks.
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, "secret", got.Get("X-Api-Key"))
+	require.Equal(t, "Bearer proxy-token", got.Get("cf-aig-authorization"))
+}
+
+func TestHTTPClient_KeepsCustomCheckRedirect(t *testing.T) {
+	t.Parallel()
+
+	redirectURL, received := testRedirectPair(t)
+	customClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	cfg, err := New(WithHTTPClient(customClient))
+	require.NoError(t, err)
+
+	resp, err := cfg.HTTPClient().Get(redirectURL)
+	require.NoError(t, err)
+	// A close error does not affect what the test checks.
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode)
+	require.Nil(t, received())
 }
 
 func TestHTTPClient_Headers_EndToEnd(t *testing.T) {
@@ -738,6 +892,7 @@ func TestHTTPClient_Headers_EndToEnd(t *testing.T) {
 
 	resp, err := cfg.HTTPClient().Do(req)
 	require.NoError(t, err)
+	// A close error does not affect what the test checks.
 	defer func() { _ = resp.Body.Close() }()
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
