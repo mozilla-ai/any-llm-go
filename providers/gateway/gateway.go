@@ -29,6 +29,7 @@ import (
 
 	"github.com/mozilla-ai/any-llm-go/config"
 	"github.com/mozilla-ai/any-llm-go/errors"
+	"github.com/mozilla-ai/any-llm-go/internal/redirect"
 	"github.com/mozilla-ai/any-llm-go/providers"
 	openaiProvider "github.com/mozilla-ai/any-llm-go/providers/openai"
 )
@@ -373,7 +374,7 @@ func capabilities() providers.Capabilities {
 		CompletionImage:     true,
 		CompletionPDF:       true,
 		CompletionReasoning: true,
-		CompletionStreaming:  true,
+		CompletionStreaming: true,
 		CompletionTools:     true,
 		Embedding:           true,
 		ListModels:          true,
@@ -703,7 +704,9 @@ func (p *Provider) handleRerankErrorResponse(resp *http.Response) error {
 	case http.StatusTooManyRequests:
 		return errors.NewRateLimitError(providerName, fmt.Errorf("%s", msg))
 	case http.StatusBadGateway:
-		return &UpstreamProviderError{BaseError: errors.New(errCodeUpstreamProvider, providerName, fmt.Errorf("%s", msg), ErrUpstreamProvider)}
+		return &UpstreamProviderError{
+			BaseError: errors.New(errCodeUpstreamProvider, providerName, fmt.Errorf("%s", msg), ErrUpstreamProvider),
+		}
 	case http.StatusGatewayTimeout:
 		return &TimeoutError{BaseError: errors.New(errCodeTimeout, providerName, fmt.Errorf("%s", msg), ErrTimeout)}
 	default:
@@ -751,6 +754,12 @@ func parseRerankError(body []byte) rerankError {
 // RoundTrip implements http.RoundTripper by cloning the request and injecting
 // the configured header before delegating to the base transport.
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// The header is a credential for the gateway, so a redirect to another
+	// origin goes out without it.
+	if redirect.LeftOrigin(req) {
+		return t.base.RoundTrip(req)
+	}
+
 	clone := req.Clone(req.Context())
 	clone.Header.Set(t.header, t.value)
 	return t.base.RoundTrip(clone)
@@ -765,7 +774,9 @@ func newBearerClient(base *http.Client, token string) *http.Client {
 		transport = http.DefaultTransport
 	}
 	return &http.Client{
-		Timeout: base.Timeout,
+		Timeout:       base.Timeout,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
 		Transport: &headerTransport{
 			base:   transport,
 			header: "Authorization",
@@ -783,7 +794,9 @@ func newHeaderClient(base *http.Client, headerValue string) *http.Client {
 		transport = http.DefaultTransport
 	}
 	return &http.Client{
-		Timeout: base.Timeout,
+		Timeout:       base.Timeout,
+		CheckRedirect: base.CheckRedirect,
+		Jar:           base.Jar,
 		Transport: &headerTransport{
 			base:   transport,
 			header: apiKeyHeaderName,
