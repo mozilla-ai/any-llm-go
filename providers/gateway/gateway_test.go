@@ -2265,3 +2265,68 @@ func TestIntegrationBatchNotComplete(t *testing.T) {
 	require.True(t, stderrors.Is(err, ErrBatchNotComplete),
 		"expected ErrBatchNotComplete, got %v", err)
 }
+
+func TestAuthClients_CrossOriginRedirect_DropCredentials(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		client func(base *http.Client) *http.Client
+		header string
+		name   string
+	}{
+		{
+			client: func(base *http.Client) *http.Client { return newHeaderClient(base, bearerPrefix+"gw-key") },
+			header: apiKeyHeaderName,
+			name:   "gateway key header",
+		},
+		{
+			client: func(base *http.Client) *http.Client { return newBearerClient(base, "platform-token") },
+			header: authorizationHeader,
+			name:   "platform bearer token",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var got http.Header
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Header.Clone()
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(target.Close)
+
+			var sent string
+			redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sent = r.Header.Get(tc.header)
+				http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(redirector.Close)
+
+			cfg, err := config.New()
+			require.NoError(t, err)
+
+			resp, err := tc.client(cfg.HTTPClient()).Get(redirector.URL)
+			require.NoError(t, err)
+			// A close error does not affect what the test checks.
+			defer func() { _ = resp.Body.Close() }()
+
+			require.NotEmpty(t, sent)
+			require.NotNil(t, got)
+			require.Empty(t, got.Get(tc.header))
+		})
+	}
+}
+
+func TestAuthClients_KeepBaseRedirectPolicy(t *testing.T) {
+	t.Parallel()
+
+	base := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+
+	for _, client := range []*http.Client{newHeaderClient(base, "value"), newBearerClient(base, "token")} {
+		require.ErrorIs(t, client.CheckRedirect(nil, nil), http.ErrUseLastResponse)
+	}
+}
