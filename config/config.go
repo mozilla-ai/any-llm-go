@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mozilla-ai/any-llm-go/internal/redirect"
 )
 
 // Config holds the configuration for a provider.
@@ -47,19 +49,24 @@ type headerTransport struct {
 
 // RoundTrip injects the configured headers and forwards the request.
 // It operates on a clone so the caller's *http.Request is left unmodified,
-// per the http.RoundTripper contract.
+// per the http.RoundTripper contract. A redirect that left the original
+// origin is forwarded without the headers, since they may carry credentials.
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+
+	if redirect.LeftOrigin(req) {
+		return base.RoundTrip(req)
+	}
+
 	clone := req.Clone(req.Context())
 	for key, values := range t.headers {
 		clone.Header.Del(key)
 		for _, value := range values {
 			clone.Header.Add(key, value)
 		}
-	}
-
-	base := t.base
-	if base == nil {
-		base = http.DefaultTransport
 	}
 
 	return base.RoundTrip(clone)
@@ -164,6 +171,10 @@ func WithHeader(key string, value string) Option {
 // When a custom client is provided, the Timeout field is ignored for HTTP requests
 // since the custom client manages its own timeout configuration.
 // If both WithHTTPClient and WithTimeout are used, the custom client takes precedence.
+//
+// The client is not used as is. HTTPClient copies its Transport, Timeout, CheckRedirect,
+// and Jar into a new client that wraps them, and the caller's client is not modified.
+// Changes made to the client after New returns have no effect.
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *Config) error {
 		if client == nil {
@@ -198,28 +209,35 @@ func (c *Config) ExtraValue(key string) (any, bool) {
 }
 
 // HTTPClient returns the HTTP client used for requests, creating and caching one on first use.
+// The base is the client from WithHTTPClient, or a client that uses the configured Timeout.
 // When Headers are configured, the returned client wraps the base transport to inject those
-// headers on every request; the base is the client from WithHTTPClient, or a lazily-created
-// client using the configured Timeout.
+// headers on every request.
 //
-// Note: with Headers set, the returned *http.Client is a distinct value from any client passed
-// to WithHTTPClient — its Timeout, CheckRedirect, and Jar are copied, but the pointer differs.
+// The returned client removes credential headers from a redirect that leaves the origin of the
+// first request, then applies the base client's CheckRedirect.
+//
+// Note: the returned *http.Client is a distinct value from any client passed to WithHTTPClient.
+// Its Transport, Timeout, and Jar are copied, but the pointer differs.
 func (c *Config) HTTPClient() *http.Client {
 	c.httpClientOnce.Do(func() {
-		if c.httpClient == nil {
-			c.httpClient = &http.Client{Timeout: c.Timeout}
+		base := c.httpClient
+		if base == nil {
+			base = &http.Client{Timeout: c.Timeout}
 		}
 
+		transport := base.Transport
 		if len(c.Headers) > 0 {
-			c.httpClient = &http.Client{
-				Transport: &headerTransport{
-					base:    c.httpClient.Transport,
-					headers: c.Headers.Clone(),
-				},
-				Timeout:       c.httpClient.Timeout,
-				CheckRedirect: c.httpClient.CheckRedirect,
-				Jar:           c.httpClient.Jar,
+			transport = &headerTransport{
+				base:    base.Transport,
+				headers: c.Headers.Clone(),
 			}
+		}
+
+		c.httpClient = &http.Client{
+			Transport:     transport,
+			Timeout:       base.Timeout,
+			CheckRedirect: redirect.CheckRedirect(base.CheckRedirect),
+			Jar:           base.Jar,
 		}
 	})
 
